@@ -73,10 +73,48 @@ def features(xyz,key):
  a=np.log1p(np.stack(raw,axis=1));b=smooth(a,1.1,axis=0);c=smooth(a,3.6,axis=0)
  sig=smooth(a,10,axis=0)
  features=[a,b,sig,b-c,b-sig,maximum_filter1d(b,9,axis=0)-b]
- for k in (-4,-2,2,4):features.append(np.roll(b,k,axis=0)-sig)
+ for k in (-4,-2,2,4):features.append(b[np.clip(np.arange(n)-k,0,n-1)]-sig)
+ # Terrain-normalised scans are dense in some sources, sparse in others.
+ # Use a second set of branch height cues that tolerates a wandering axis:
+ # annular density, sector occupancy, and oblique back-projections.
+ proxy=[]
+ for left,right in [(.025,.14),(.14,.35),(.35,.8),(.8,1.8)]:
+  mask=(off>left)&(off<=right)
+  angles=sector[mask]//2
+  cloud=np.bincount((bins[mask]*16+angles),minlength=n*16).reshape(n,16)
+  blur=smooth(cloud.astype(float),2.25,axis=0)
+  proxy.append(np.log1p(blur.sum(axis=1)))
+  proxy.append(np.sqrt(blur).sum(axis=1)/(1+np.sqrt(blur.sum(axis=1))))
+  proxy.append((1-np.exp(-blur*2)).sum(axis=1))
+  if left<.8:
+   for slope in (-.45,.25,.65):
+    heights=np.rint((z[mask]-slope*off[mask])/BIN).astype(int)
+    hist=np.bincount(heights[(heights>=0)&(heights<n)],minlength=n)
+    proxy.append(np.log1p(smooth(hist.astype(float),1.1)))
+ # Wider annuli about a smooth central location, less sensitive to losing
+ # the stem in the upper canopy. Use only scan coordinates, never label X/Y.
+ if len(x)>30:
+  x0,y0=np.median(x),np.median(y)
+  dist=np.hypot(x-x0,y-y0)
+  core=dist<=np.quantile(dist,.40)
+  w=smooth(levelcount(core).astype(float),28)
+  ctr=[smooth(np.bincount(bins[core],weights=coords[core]-center,minlength=n),28)/(w+1)+center for coords,center in ((x,x0),(y,y0))]
+  delta=np.hypot(x-ctr[0][bins],y-ctr[1][bins])
+ else:delta=rad
+ for bound in (.16,.35,.65,1.1):
+  proxy.append(np.log1p(levelcount(delta<=bound)))
+ proj=np.stack(proxy,axis=1)
+ broad=smooth(proj,10,axis=0)
+ local=smooth(proj,1.35,axis=0)
+ residual=local-broad
+ std=np.sqrt(.01+smooth(residual**2,22,axis=0))
+ f2=[local,broad,residual/std,(smooth(proj,4,axis=0)-broad)/std]
+ for shift in (-6,6):
+  f2.append((local[np.clip(np.arange(n)+shift,0,n-1)]-broad)/std)
+
  zz=np.arange(n)*BIN
  extra=np.stack([zz/h,zz,h-zz,np.full(n,h),np.full(n,['FI','NO','SE'].index(origin(key))),np.interp(zz,np.arange(len(model))*.25+.2,model[:,2])],axis=1)
- return np.hstack(features+[extra]).astype(np.float32)
+ return np.hstack(features+[extra]+f2).astype(np.float32)
 def truth(zf):
  name=next(n for n in zf.namelist() if n.lower().endswith('/train/branch_references.csv') or n.lower()=='train/branch_references.csv')
  t=collections.defaultdict(list)
@@ -92,8 +130,8 @@ def loadall(path,cache,njobs):
    k=Path(i.filename).stem
    train='/train/' in ('/'+i.filename.lower())
    if train and k not in labels:raise ValueError('Unknown training id: '+k)
-   save=cache/f'{k}-{i.CRC:08x}.npy'
-   if save.exists():featureset=np.load(save)
+   save=cache/f'v2-{k}-{i.CRC:08x}.npy'
+   if save.exists():featureset=np.load(save,allow_pickle=False)
    else:
     a=laspy.read(io.BytesIO(zf.read(i)),laz_backend=laspy.LazBackend.Lazrs)
     xyz=np.column_stack([getattr(a,s) for s in ('X','Y','Z')])*a.header.scales+a.header.offsets
@@ -115,61 +153,176 @@ def score(y,pred):
   elif y[a]<p[b]-.0500001:a+=1
   else:a+=1;b+=1;tp+=1
  return np.array([2*tp/(len(y)+len(p)),tp/max(len(p),1),tp/len(y)])
-def fit(data,ids,seed=602):
+
+def fit(data,ids,source=None,seed=602):
  from sklearn.ensemble import HistGradientBoostingRegressor
  xx=[];yy=[];wt=[]
  counts=collections.Counter(map(origin,ids))
  for k in ids:
+  if source and origin(k)!=source:continue
   f,y=data[k];z=np.arange(len(f))*BIN
-  mask=(z<y[-1]+.05)&(z>=.3)
+  mask=(z<=y[-1]+.05)&(z>=.3)
   dist=np.abs(z[mask,None]-y[None,:]).min(axis=1)
-  # Smooth indicator of a successful match in the 5 cm window.
-  target=1./(1.+np.exp(np.clip((dist-.044)/.010,-25,25)))
-  xx.append(f[mask]);yy.append(target)
+  target=1/(1+np.exp(np.clip((dist-.045)/.011,-25,25)))
+  # 33 channels x 10 scales and offsets, then six structural features.
+  # A pooled predictor for shared stem structure. Local models also
+  # see wider, oblique windows and coarse angular occupancy features.
+  xx.append(f[mask,:336] if not source else f[mask])
+  yy.append(target)
   wt.append(np.full(len(target),1./(len(target)*counts[origin(k)]**.55)))
  X=np.vstack(xx);y=np.concatenate(yy);w=np.concatenate(wt)
- reg=HistGradientBoostingRegressor(max_depth=5,max_iter=105,learning_rate=.097,max_leaf_nodes=23,min_samples_leaf=45,l2_regularization=2,early_stopping=False,random_state=seed,max_bins=95,max_features=.55)
+ sparse=source=='NO'
+ reg=HistGradientBoostingRegressor(max_depth=4 if sparse else 5,
+  max_iter=64 if sparse else (95 if len(ids)>16 else 52),
+  learning_rate=.075 if sparse else .097,max_leaf_nodes=12 if sparse else 23,
+  min_samples_leaf=105 if sparse else 45,l2_regularization=6 if sparse else 2,
+  early_stopping=False,random_state=seed,max_bins=80,max_features=.55)
  reg.fit(X,y,sample_weight=w/w.mean())
  return reg
-def peaks(p,src):
- sig=smooth(p,.78)
- eligible=np.flatnonzero((sig==maximum_filter1d(sig,size=5))&(np.arange(len(sig))>=20))
- cand=[]
- for i in eligible[np.argsort(-sig[eligible])]:
-  sl=np.arange(max(0,i-2),min(len(p),i+3))
-  loc=np.average(sl,weights=np.maximum(.01,p[sl]-sig[i]+.15))
-  cand.append((round(float(loc*BIN),4),float(sig[i])))
- return cand
-def select(candidates,t,gap):
- chosen=[]
- for x,val in candidates:
-  if val<t and chosen:break
-  if all(abs(y-x)>=gap for y in chosen):chosen.append(x)
+
+def infer(data,train,query):
+ assert not set(train)&set(query)
+ common=fit(data,train)
+ estimates={}
+ for src in sorted(set(map(origin,query))):
+  members=[k for k in query if origin(k)==src]
+  expert=fit(data,train,src) if src in ('NO','SE') and sum(origin(k)==src for k in train)>=8 else None
+  for k in members:
+   f=data[k][0];pool=common.predict(f[:,:336])
+   out=expert.predict(f) if expert else pool
+   estimates[k]=(pool,out)
+ return estimates
+
+def folds(ids):
+ # Group Norwegian trees belonging to one plot. No height bins from the
+ # same tree can occur on opposite sides of a split.
+ grouped=collections.defaultdict(list)
+ for k in sorted(ids):grouped[origin(k)].append(k)
+ n=min(3,len(ids));fold=[[] for _ in range(n)]
+ for src,group in grouped.items():
+  sites=collections.defaultdict(list)
+  for k in group:sites[k.split('_tree')[0] if src=='NO' else k].append(k)
+  order=list(sites);np.random.default_rng(2026).shuffle(order)
+  total=[0]*n
+  for g in sorted(order,key=lambda t:-len(sites[t])):
+   i=min(range(n),key=lambda ii:(total[ii],len(fold[ii]),ii))
+   fold[i]+=sites[g];total[i]+=len(sites[g])
+ return [x for x in fold if x]
+
+def calibrator(data,ids,raw,w):
+ # Cross-fitted probability calibration. Bin peaks and non-peaks alike.
+ # Shrink conditional match frequencies towards uncalibrated predictions.
+ from sklearn.isotonic import IsotonicRegression
+ cnt=np.zeros(101);hit=np.zeros(101);brier=[]
+ for k in ids:
+  a,b=raw[k];p=np.clip((1-w)*a+w*b,0,1)
+  y=data[k][1]
+  z=np.arange(len(p))*BIN
+  m=(z>=.4)&(z<=y[-1]+.05)
+  good=np.abs(z[m,None]-y[None,:]).min(1)<=.0500001
+  idx=np.rint(p[m]*100).astype(int)
+  bw=1000/max(1,len(idx))
+  cnt+=np.bincount(idx,minlength=101)*bw
+  hit+=np.bincount(idx,weights=good,minlength=101)*bw
+  brier.append(np.mean((p[m]-good)**2))
+ grid=np.arange(101)*.01
+ prob=IsotonicRegression().fit_transform(grid,(hit+5*grid)/(cnt+5),sample_weight=cnt+5)
+ return float(np.mean(brier)),prob
+
+def candidates(raw,spec):
+ a,b=raw;w=spec['expert']
+ p=np.clip((1-w)*a+w*b,0,1)
+ signal=smooth(.7*np.interp(p,np.arange(101)/100,spec['calibration'])+.3*p,.63)
+ signal[:20]=0.
+ # Centres are ordered by confidence. Adjacent predictions use
+ # non-maximum suppression with minimum spacing chosen by source.
+ ix=np.flatnonzero((signal==maximum_filter1d(signal,5))&(signal>0))
+ if not len(ix):ix=np.array([np.argmax(signal[20:])+20])
+ rows=np.clip(ix[:,None]+np.arange(-2,3),0,len(p)-1)
+ wt=np.maximum(.006,signal[rows]-signal[ix,None]+.14)
+ loc=(rows*wt).sum(1)/wt.sum(1)*BIN
+ return np.asarray(loc),signal[ix]
+
+def selected(c,t,gap):
+ x,weight=c
+ # Peaks are sorted by score. Locate conflicts using a 1 mm grid
+ # without modifying the original floating-point peak locations.
+ order=np.argsort(-weight,kind='stable')
+ chosen=[];blocked=np.zeros(int(1000*x.max())+2,dtype=bool)
+ width=round(gap*1000)
+ for i in order:
+  if weight[i]<t and chosen:break
+  j=round(x[i]*1000)
+  if not blocked[j]:
+   chosen.append(x[i])
+   blocked[max(0,j-width+1):j+width]=True
  return np.sort(chosen)
+
+def spacing_search(data,ids):
+ # Greedy ordered matching vectorised over candidate spacings. Two
+ # reference labels can never be assigned to the same slot.
+ starts=np.arange(.05,12.01,.1)
+ intervals=np.arange(.085,.61,.005)
+ starts,intervals=np.meshgrid(starts,intervals)
+ starts=starts.ravel();intervals=intervals.ravel()
+ scores=[]
+ for k in ids:
+  f,y=data[k];top=min(y[-1]+.0500001,(len(f)-1)*BIN)
+  slots=np.maximum(0,np.floor((top-starts)/intervals+1.0+1.e-8))
+  available=np.zeros(len(starts))
+  matches=np.zeros(len(starts))
+  for target in y:
+   j=np.maximum(available,np.ceil((target-.0500001-starts)/intervals))
+   ok=(j<slots)&(starts+intervals*j<=target+.0500001)
+   available=np.where(ok,j+1,available)
+   matches+=ok
+  scores.append(2*matches/(len(y)+slots))
+ best=int(np.argmax(np.mean(scores,axis=0)))
+ return float(starts[best]),round(float(intervals[best]),4)
+def comb(n,start,spacing):
+ p=np.arange(start,(n-1)*BIN+.000001,spacing)
+ return p if len(p) else np.array([(n-1)*BIN*.5])
+
+def decode(raw,spec):
+ if spec['use_comb']:return comb(len(raw[0]),*spec['comb'])
+ return selected(candidates(raw,spec),spec['cutoff'],spec['gap'])
+
 def calibrate(data,ids):
- groups=collections.defaultdict(list)
- for k in ids:groups[origin(k)].append(k)
- held=[]
- for group in groups.values():
-  take=max(1,round(len(group)/5)) if len(group)>1 else 0
-  held.extend(np.random.default_rng(2026).permutation(sorted(group))[:take])
- model=fit(data,sorted(set(ids)-set(held)))
- source_scores={};params={}
- for src,group in groups.items():
-  validation=[k for k in held if k in group]
-  candidates=[(data[k][1],peaks(model.predict(data[k][0]),src)) for k in validation]
-  if not validation:params[src]=(.32,.12);continue
-  # Learn a global confidence cutoff and exclusion distance per scanner.
+ raw={}
+ for test in folds(ids):
+  fit_ids=sorted(set(ids)-set(test))
+  if not fit_ids:raise ValueError('Insufficient independent training trees')
+  raw.update(infer(data,fit_ids,test))
+ assert set(raw)==set(ids)
+ params={};details={}
+ for src in sorted(set(map(origin,ids))):
+  members=[k for k in ids if origin(k)==src]
+  options=[0.,.25,.50,.75,1.] if src!='FI' else [0.]
+  blends=[]
+  for weight in options:
+   loss,prob=calibrator(data,members,raw,weight)
+   blends.append((loss,weight,prob))
+  loss,w,prob=min(blends,key=lambda candidate:candidate[0])
+  spec=dict(expert=w,calibration=prob.tolist())
+  events={k:candidates(raw[k],spec) for k in members}
   configs=[]
-  for t in np.arange(.13,.54,.035):
-   for gap in [.085,.11,.14,.17,.2]:
-    values=np.mean([score(y,select(c,t,gap)) for y,c in candidates],axis=0)
-    configs.append([float(values[0]),float(t),float(gap),values.tolist()])
-  top=max(configs)
-  params[src]=top[1:3]
-  source_scores[src]=dict(trees=len(validation),f1_precision_recall=top[3],cutoff=top[1],gap=top[2])
-  print('Tuning only',src,source_scores[src],flush=True)
- return params,source_scores
+  for gap in [.09,.11,.14,.17,.20,.24]:
+   for t in [.07,.105,.14,.17,.20,.23,.26,.29,.32,.35,.38,.41,.44,.47,.5]:
+    results=[score(data[k][1],selected(events[k],t,gap)) for k in members]
+    f1,prec,rec=np.mean(results,axis=0)
+    configs.append((float(f1),float(prec),float(rec),t,gap))
+  best=max(m[0] for m in configs)
+  # Prefer a stable threshold if neighbouring choices are indistinguishable.
+  f1,prec,rec,t,gap=min((m for m in configs if m[0]>=best-.002),key=lambda m:abs(m[3]-.5*best)+abs(m[4]-.14)*.10)
+  comb_params=spacing_search(data,members)
+  base=float(np.mean([score(data[k][1],comb(len(data[k][0]),*comb_params))[0] for k in members]))
+  use_comb=(base>f1+.005)
+  spec.update(cutoff=t,gap=gap,comb=comb_params,use_comb=use_comb)
+  params[src]=spec
+  details[src]=dict(trees=len(members),expert_weight=w,cutoff=t,min_spacing=gap,inner_f1=f1,comb_fit_f1=base,comb=comb_params,use_comb=use_comb)
+  print('Inner calibration only',src,details[src],flush=True)
+ return params,details
+
 
 def assessment(data,ids):
  # Withhold disjoint whole trees before fitting either model or selecting thresholds.
@@ -180,8 +333,8 @@ def assessment(data,ids):
   n=max(1,len(group)//5)
   hold.extend(group[-n:]);train.extend(group[:-n])
  if not hold:raise ValueError('Need at least five training trees from one source')
- params,_=calibrate(data,train)
- model=fit(data,train)
+ params,details=calibrate(data,train)
+ raw=infer(data,train,hold)
  results={}
  for src in ['FI','NO','SE']:
   present=[k for k in hold if origin(k)==src]
@@ -189,10 +342,10 @@ def assessment(data,ids):
   evaluations={}
   for k in present:
    f,truth=data[k]
-   p=select(peaks(model.predict(f),src),*params[src])
+   p=decode(raw[k],params[src])
    evaluations[k]=score(truth,p).tolist()
   combined=np.mean(list(evaluations.values()),axis=0)
-  results[src]=dict(train=[k for k in train if origin(k)==src],test=present,f1_precision_recall=combined.tolist(),by_tree=evaluations)
+  results[src]=dict(train=[k for k in train if origin(k)==src],test=present,f1_precision_recall=combined.tolist(),by_tree=evaluations,inner=details[src])
   print('Held-out trees',src,len(present),combined.tolist(),flush=True)
  return results
 
@@ -221,11 +374,11 @@ def main():
  if args.preview:return
  if len(train)!=len(labels) or len(train)!=189 or not test:raise ValueError('Incomplete data')
  if any(origin(k) not in params for k in test):raise ValueError('Missing training source')
- model=fit(data,train)
+ raw=infer(data,train,test)
  rows=[]
  for k in test:
-  src=origin(k);prob=model.predict(data[k][0])
-  p=select(peaks(prob,src),*params[src])
+  src=origin(k)
+  p=decode(raw[k],params[src])
   if len(p)==0 or not np.isfinite(p).all() or min(p)<=0 or min(np.diff(p),default=1)<.06:raise ValueError(k)
   rows.extend((k,f'{z:.4f}',i) for i,z in enumerate(p,1))
  assert set(row[0] for row in rows)==set(test)
@@ -235,4 +388,6 @@ def main():
  with zipfile.ZipFile(HERE/'whorl-predictions.zip','w',zipfile.ZIP_DEFLATED) as archive:archive.write(dest,arcname=dest.name)
  print('Rows',len(rows),'trees',len(test))
 if __name__=='__main__':main()
+
+
 

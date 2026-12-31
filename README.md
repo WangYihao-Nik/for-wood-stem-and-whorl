@@ -6,7 +6,7 @@ This repository estimates stem diameters and the heights of branch whorls from i
 
 ## Reproduce
 
-Download the original, unmodified [FOR-wood v2 archive](https://doi.org/10.5281/zenodo.24083541). Use a clean Python 3.14 environment. The reference environment is CPython 3.14.6 on Windows x64. The two workers run on CPU.
+Download the original, unmodified [FOR-wood v2 archive](https://doi.org/10.5281/zenodo.24083541). Use a clean Python 3.14 environment. The reference environment is CPython 3.14.6 on Windows x64. The two estimators run concurrently on CPU. The worker count is per estimator.
 
 ```sh
 python -m pip install -r requirements.txt
@@ -20,15 +20,15 @@ For a training-only check, append `--preview` to the command. This also supports
 
 ## Stem diameter
 
-The estimator finds the densest low stem region and follows it upward in 25 cm steps. Circles from random triples are scored by radial support, angular coverage and consistency with the previous section. A robust fit reduces the influence of branches. A second pass follows the smoothed centreline. A weighted taper model fills low-confidence sections.
+A first pass follows the densest part of the trunk through overlapping cross sections. Robust circle fits provide a geometric radius, angular coverage and residual shape. A second pass uses neighbouring stem sections to estimate taper and reject branch returns. Further features summarize the central mass and radial distribution at multiple heights and scales.
 
-Four-fold cross-validation groups rows by tree. Candidate profiles include the geometric fit, a correction for widening near the crown, Extra Trees, histogram gradient boosting and a blend. Selection minimizes pooled root mean squared diameter error at 0.6 m, 1.3 m and successive whole metres from 2 m within the labelled height range. Missing diameter cells are skipped. The selected estimator is fitted to the training data before inference. The local selection metric in `diam/evaluation.json` is a model-selection estimate.
+Each diameter candidate is evaluated in four folds grouped by tree. This compares the initial geometric estimate and regression alternatives with smoothed profiles and additional radial features. At each source, the candidate with the lowest pooled validation error is refit for the final predictions. The value in diam/evaluation.json reflects model selection on training trees. The hidden benchmark is scored separately.
 
-## Whorl heights
+## Branch whorls
 
-The detector measures point counts, radial offsets and angular coverage in 2 cm height bins around the estimated stem. Gradient boosting learns a smooth proximity target from the training whorls. The model selects local maxima using thresholds and minimum spacing calibrated on trees held out within each data source. The source is inferred from the public tree naming convention. Fixed random seeds govern sampling and fitting.
+The detector follows the central stem and aggregates point counts, angular coverage and radial structure in 2 cm height bins. A shared gradient boosting model is combined with source-specific estimators for aerial scans from Norway and ground-based scans from Sweden. Within training, three folds of whole trees are used to calibrate the estimates and choose the peak threshold and spacing. Norwegian trees from one plot stay together in this calibration split. The method compares the detector with a regular spacing model fitted on training labels to account for sparse returns.
 
-The separate validation pass reserves the final fifth of sorted tree IDs within each source for assessment, then tunes parameters on a different subset. It writes `whorl/validation.json` with per-tree precision, recall and F1 using one-to-one matches within 5 cm. The official Skill score depends on the organizer's baseline and hidden labels. The final run recalibrates on the training set and predicts heights for every test tree.
+The outer validation step holds back the final fifth of the sorted IDs in each source before model fitting and calibration. The file whorl/validation.json reports precision, recall and F1 computed with a one-to-one height match within 5 cm. Official Skill uses the organizers' baseline and hidden labels. The final fit uses all training trees.
 
 ## Data credit
 

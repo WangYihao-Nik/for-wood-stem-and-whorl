@@ -97,3 +97,170 @@ def scan(points,seed=42):
         second.append(q)
     return dict(z=levels,raw=rings,second=np.array(second),h=h,dense=int(dense),count=len(P),start=m[2],origin=origin)
 
+def sectional_features(xyz,s,tid):
+    """Independent low-frequency taper prior and tilt-corrected radial bands."""
+    P=xyz[np.argsort(xyz[:,2])]
+    z=P[:,2]
+    x=P[:,:2]
+    fi,no=tid.isdigit(),tid.startswith('plot')
+    h=float(s['h'])
+    levels=s['z']
+    # Find the dense core across several metres. The height-dependent
+    # median is safer on airborne returns than a single thin cross-section.
+    def slab(a,b):
+        i,j=np.searchsorted(z,[a,b])
+        return x[i:j],z[i:j]
+    low,_=slab(.55,min(8,h*.45))
+    if len(low)<8:low=x
+    base=np.median(low,axis=0)
+    raw=s['second']
+    default=raw[:,:2]+s['origin']
+    centers=[]; radii=[]; quality=[]; width=[]
+    Dnom=np.clip(.0135*h-.042,.12,.53)
+    prior=Dnom*np.maximum(.025,1-((levels-1.3)/h)*.54-((levels-1.3)/h)**2*.43)
+    start=np.median(default[:10],axis=0) if not no else base.copy()
+    pos=start.copy();velocity=pos*0
+    for j,t in enumerate(levels):
+        points,_=slab(t-(.80 if no else .32),t+(.80 if no else .32))
+        if len(points)>2500:points=points[::int(np.ceil(len(points)/2500))]
+        r=.5*prior[j]
+        center=pos+velocity
+        if not no:
+            mix=np.clip(.20+raw[j,3]*.62,.2,.82)
+            if np.linalg.norm(center-default[j])<.22:
+                center=mix*default[j]+(1-mix)*center
+        if j==0 and no and len(points)>4:
+            center=np.median(points,axis=0)
+        initial=center.copy()
+        # Smoothly downweight outer branches before estimating the center.
+        for it in range(4):
+            u=points-center
+            d2=(u*u).sum(1)
+            bw=max(.075,r*(1.08 if it>0 else 1.68))
+            weights=1/(1+(d2/(2.3*bw*bw))**2.5)
+            if weights.sum()<3:break
+            shift=weights@u/weights.sum()
+            center+=np.clip(shift,-.12,.12)*(.75 if no else .30)
+        if no and j<5:
+            pos=center.copy()
+        else:
+            delta=np.clip(center-pos-velocity,-.045,.045)
+            velocity=np.clip(.78*velocity+.17*delta,-.026,.026)
+            pos=pos+velocity+.72*delta
+        centers.append(pos.copy())
+    centers=gaussian_filter1d(centers,1.5,axis=0,mode='nearest')
+    tilt=np.gradient(centers,.25,axis=0)
+    measurements=[]
+    for j,t in enumerate(levels):
+        # Undo centre-line drift across the slab before fitting a circle.
+        win=.61 if no else .125
+        points,Z=slab(t-win,t+win)
+        if len(Z)>2300:
+            step=int(np.ceil(len(Z)/2300))
+            points=points[::step];Z=Z[::step]
+        stem=points-(Z-t)[:,None]*tilt[j]
+        ref=prior[j]*.5
+        # Soft weights prefer well supported stem to branches in the crown.
+        if not no:
+            ref=.20*ref+.80*np.clip(raw[j,2],.022,.37)
+        o=centers[j].copy();r=ref
+        v=np.hypot(*(stem-o).T)
+        band=np.clip(1.55*ref+.068,.12,.52)
+        inrange=v<band
+        p=stem[inrange]
+        if len(p)>=7:
+            if no:
+                r=np.clip(np.percentile(v[inrange],42),.53*ref,1.47*ref)
+            for step in range(5):
+                u=p-o;d=np.maximum(1.e-7,np.hypot(*u.T));delta=d-r
+                # Robust fit. An inner bark observation receives a higher
+                # weight than a similarly distant point on a branch.
+                scale=(.046 if no else .019)*(.72 if step>1 else 1.4)
+                w=1/(1+(delta/scale)**2)**1.35
+                w*=np.where(delta<0,1.22,1.)
+                mat=np.column_stack([u/d[:,None],np.ones(len(d))])
+                ridge=max(.1,w.sum())*np.diag([.015,.015,.01])
+                change=np.linalg.solve((mat.T*w)@mat+ridge,(mat.T*w)@delta)
+                o+=np.clip(change[:2],-.016,.016)
+                r=np.clip(r+change[2],.006,.38)
+        u=stem-o;d=np.hypot(*u.T)
+        if len(d)==0:d=np.array([ref]);u=np.array([[ref,0]])
+        a=(np.floor((np.arctan2(u[:,1],u[:,0])+np.pi)*(16/np.pi)).astype(int)%32)
+        small=np.full(32,np.inf)
+        np.minimum.at(small,a,d)
+        clean=small[np.isfinite(small)&(small<band)]
+        close=d[d<band]
+        radial=np.percentile(close if len(close) else [ref],[5,20,35,50,70,85])
+        interior=np.percentile(clean if len(clean) else [ref],[20,40,60,80])
+        # Robust diameters from opposite visible sectors; centre errors
+        # cancel to first order for pairs of antipodal samples.
+        pair=small[:16]+small[16:]
+        pair=pair[(pair<band*2)&np.isfinite(pair)]
+        medpair=np.median(pair) if len(pair)>2 else 2*interior[2]
+        sig=.028 if no else .012
+        regular=np.abs(d-r)<sig
+        circ=len(np.unique(a[regular]))/32
+        count=np.sum(regular)
+        conf=circ*min(1,count/18)*np.exp(-4*np.mean((d<r-2*sig)[np.ones(len(d),dtype=bool)]))
+        tiltCorrect=np.clip(1.-.25*np.sum(tilt[j]**2),.96,1)
+        q=[2*r*tiltCorrect,conf,2*ref,len(close),len(d),circ,len(clean),len(pair),medpair,*list(2*radial),*list(2*interior),np.percentile(d,80),np.mean(d<.4),np.mean(d<.25),np.linalg.norm(tilt[j])]
+        measurements.append(q)
+    A=np.asarray(measurements)
+    # Tree-level crown dimensions provide an independent fallback for ULS.
+    summary=[]
+    for a,b in [(0,.23),(.23,.5),(.5,.75),(.75,1.01)]:
+        pts,_=slab(a*h,b*h)
+        if len(pts)>15000:pts=pts[::int(np.ceil(len(pts)/15000))]
+        if not len(pts):pts=np.zeros((1,2))
+        v=pts-np.median(pts,axis=0)
+        summary.extend(np.percentile(np.hypot(*v.T),[10,30,50,75,90]))
+    return dict(bands=A,canopy=np.array(summary))
+
+def contextual(s,tid,t):
+    z=s['z'];h=float(s['h'])
+    B=s['bands']
+    def gs(x,w):return gaussian_filter1d(x,w,axis=0,mode='nearest')
+    def sample(a):return np.interp(t,z,a)
+    def mean(x,w,d):return gs(x*w,d)/gs(w,d)
+    no=tid.startswith('plot');fi=tid.isdigit()
+    r=B[:,0]
+    sharp=r-median_filter(r,size=5)
+    conf=B[:,1]*np.exp(-(sharp/.023)**2)+.0002
+    narrow=mean(r,conf,1.15)
+    wide=mean(r,conf,3)
+    # Derive a shape-constrained taper from trustworthy low stem sections.
+    u=np.clip((z-1.3)/max(h-1.3,1),-.07,.999)
+    shape=np.clip(1-.44*u-.55*u**2+.32*np.exp(-2.2*z),.03,1.15)
+    mask=(z>=1)&(z<min(.41*h,9.))
+    if not mask.any(): mask=np.ones(len(z),bool)
+    scaled=np.clip(wide[mask]/shape[mask],.05,.7)
+    dbh=np.median(scaled)
+    if no:
+        dbh=np.clip(dbh,.006*h,.018*h)
+    prior=shape*dbh
+    robust=conf*np.exp(-((wide-prior)/max(.035,.14*dbh))**2)+.00002
+    basis=np.asarray([shape,u*(1-u),u**2*(1-u),np.exp(-1.4*z)]).T
+    reg=np.diag([1.3,1.6,1.1,.15])
+    target=np.array([dbh,0,0,dbh*.05])
+    for _ in range(3):
+        coef=np.linalg.solve((basis.T*robust)@basis+reg,(basis.T*robust)@r+reg@target)
+        curve=np.maximum(.001,basis@coef)
+        robust=conf/(1+((r-curve)/max(.017,.065*dbh))**2)+.00002
+    tr=mean(r,robust,1.9)
+    alpha=np.clip(gs(robust,2)*2.5,0,1)
+    corrected=curve+alpha*np.clip(tr-curve,-.033,.033)
+    taper=np.minimum.accumulate(median_filter(corrected,3,mode='nearest'))
+    data=[sample(corrected),sample(taper),sample(prior),sample(shape),sample(curve),sample(narrow),sample(wide),sample(alpha),sample(conf),sample(tr-curve),sample(r-curve),sample(sharp),sample(gs(conf,4)),sample(np.gradient(wide)),sample(np.gradient(curve))]
+    for j in range(B.shape[1]):
+        data.extend((sample(B[:,j]),sample(gs(B[:,j],2.6))))
+    for j in [0,8,9,10,11,12,15,16,17]:
+        data.extend([sample(gs(B[:,j],6)),sample(gs(B[:,j],6)-curve)])
+    for v in [dbh,scaled.std(),np.median(conf),*coef,*s['canopy']]:
+        data.append(np.full_like(t,v))
+    for j in [0,8,9,10,12,15,16,17]:
+        local=B[mask,j]/shape[mask]
+        for v in np.percentile(local,[20,50,80]):
+            data.extend([np.full_like(t,v),sample(shape)*v])
+    return np.nan_to_num(np.column_stack(data))
+
+

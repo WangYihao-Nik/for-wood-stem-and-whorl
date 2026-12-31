@@ -1,6 +1,7 @@
 """Run both FOR-wood v2 estimators locally. No network or submission calls."""
 from pathlib import Path
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import subprocess
 import sys
@@ -29,10 +30,15 @@ def run():
             if hashlib.file_digest(stream, 'md5').hexdigest() != MD5:
                 parser.error('Use the original unmodified Zenodo v2 archive.')
     workers = ['--workers', args.workers]
-    command('diam/estimate.py', data, *workers, *(['--sample'] if args.preview else []))
-    command('whorl/whorl.py', data, *workers, '--validate')
+    def branches():
+        command('whorl/whorl.py', data, *workers, '--validate')
+        if not args.preview:
+            command('whorl/whorl.py', data, *workers)
+    with ThreadPoolExecutor(2) as pool:
+        branch_job = pool.submit(branches)
+        command('diam/estimate.py', data, *workers, *(['--sample'] if args.preview else []))
+        branch_job.result()
     if not args.preview:
-        command('whorl/whorl.py', data, *workers)
         command('verify_bundle.py', data)
         print('Validated prediction archive:', ROOT / 'FOR-wood.zip')
 
