@@ -39,3 +39,7 @@ Philiph Lundberg, Stefano Puliti, Jiri Pyörälä and coauthors, [FOR-wood v2](h
 ## Automated verification
 
 The optional manual workflow runs the same training and verification on a standard Ubuntu runner. It downloads the published scans from Zenodo, checks the archive, and reports validation by tree. To retrieve the predictions privately, supply the base64 representation of a public PEM recipient certificate when dispatching the workflow. Only a CMS-encrypted output bundle is retained, for one day. Do not provide private keys. Without a certificate the job only reports validation.
+
+## Section diagnostics
+
+Run python -B sections.py forest.zip --workers 2 to validate a compact representation of the point clouds. This checks a second centreline fit, radial counts, angular occupancy, projected branch heights, and cross-section statistics on each tree. The features are computed without reference labels. The local file profiles.npz contains the derived arrays and train/test flags for comparing estimators. The workflow also verifies the archive round trip and includes the section diagnostics in the encrypted output. No coordinates or reference labels are published.

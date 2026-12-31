@@ -31,13 +31,15 @@ jobs:
         run: |
           python -u -B run.py forest.zip --workers 2
           cat diam/evaluation.json
+      - name: Test the new section descriptors on all scans
+        run: python -B -u sections.py forest.zip --workers 2
       - name: Package predictions for the submitter
         if: inputs.certificate != ''
         env:
           PUBLIC_CERT: ${{ inputs.certificate }}
         run: |
           printf '%s' "$PUBLIC_CERT" | base64 -d > recipient.pem
-          zip -q -j outputs.zip FOR-wood.zip diam/evaluation.json whorl/validation.json
+          zip -q -j outputs.zip FOR-wood.zip diam/evaluation.json whorl/validation.json profiles.npz
           openssl cms -encrypt -binary -aes-256-cbc -in outputs.zip -outform DER -out predictions.cms recipient.pem
       - uses: actions/upload-artifact@v7
         if: inputs.certificate != ''
