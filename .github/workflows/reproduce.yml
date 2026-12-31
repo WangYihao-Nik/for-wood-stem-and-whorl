@@ -1,0 +1,48 @@
+name: Reproduce FOR-wood v2
+on:
+  workflow_dispatch:
+    inputs:
+      certificate:
+        description: Optional public X.509 certificate (base64 of PEM) for the prediction bundle
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - name: Check packages and submission rules
+        run: |
+          python -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: -r requirements.txt
+          python -B test_format.py
+      - name: Fetch and check the public scans
+        run: |
+          curl --retry 2 --retry-delay 65 -fsSL --max-time 1100 -o forest.zip 'https://zenodo.org/records/24083541/files/ST_WhorlDetection_StemEstimation_v2.zip?download=1'
+          echo 'cb5f0fae16ed0824f964c35e7c91cd70  forest.zip' | md5sum -c
+      - name: Validate by tree and predict both targets
+        run: |
+          python -u -B run.py forest.zip --workers 2
+          cat diam/evaluation.json
+      - name: Package predictions for the submitter
+        if: inputs.certificate != ''
+        env:
+          PUBLIC_CERT: ${{ inputs.certificate }}
+        run: |
+          printf '%s' "$PUBLIC_CERT" | base64 -d > recipient.pem
+          zip -q -j outputs.zip FOR-wood.zip diam/evaluation.json whorl/validation.json
+          openssl cms -encrypt -binary -aes-256-cbc -in outputs.zip -outform DER -out predictions.cms recipient.pem
+      - uses: actions/upload-artifact@v7
+        if: inputs.certificate != ''
+        with:
+          name: protected-predictions
+          path: predictions.cms
+          if-no-files-found: error
+          retention-days: 1

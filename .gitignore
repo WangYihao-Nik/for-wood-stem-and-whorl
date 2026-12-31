@@ -1,0 +1,13 @@
+*.zip
+*.laz
+*.las
+*.csv
+*.npy
+*.npz
+*.json
+*.log
+.venv/
+cache/
+__pycache__/
+*.pyc
+deps/
